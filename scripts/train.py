@@ -114,7 +114,8 @@ def main():
     
     train_masks_subdir = args.masks_subdir if args.masks_subdir else config.get("masks_subdir", "train/masks")
     val_masks_subdir = args.val_masks_subdir if args.val_masks_subdir else (
-        args.masks_subdir.replace("train", "validation") if (args.masks_subdir and "train" in args.masks_subdir) else "validation/masks"
+        args.masks_subdir.replace("train", "validation") if (args.masks_subdir and "train" in args.masks_subdir) 
+        else config.get("val_masks_subdir", "validation/masks")
     )
     mask_prefix = args.mask_prefix if args.mask_prefix else config.get("mask_prefix", "mask_")
 

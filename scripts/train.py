@@ -52,22 +52,12 @@ def main():
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--output-dir", type=str, default="outputs")
     parser.add_argument("--disable-sd15", action="store_true", help="Disable SD 1.5 Surrogate")
-    parser.add_argument("--masks-subdir", type=str, default=None, help="Override train masks directory (e.g. train/maks_clothing)")
-    parser.add_argument("--val-masks-subdir", type=str, default=None, help="Override val masks directory (e.g. validation/maks_clothing)")
-    parser.add_argument("--mask-prefix", type=str, default=None, help="Prefix for mask files (e.g. mask_clothing_)")
-    parser.add_argument("--cache-dir", type=str, default="/content/drive/MyDrive/huggingface_cache", help="Path to cache HuggingFace models (ideal for Colab)")
-    parser.add_argument("--use-wandb", action="store_true", help="Enable Weights & Biases logging")
-    parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (epochs)")
-    parser.add_argument("--min-delta", type=float, default=1e-4, help="Early stopping min delta")
-    parser.add_argument("--epochs", type=int, default=300, help="Maximum number of epochs to train (default: 300)")
-    parser.add_argument("--batch-size", type=int, default=None, help="Batch size per GPU (overrides config)")
+    parser.add_argument("--cache-dir", type=str, default="/content/drive/MyDrive/huggingface_cache", help="Path to cache HuggingFace models")
     args = parser.parse_args()
 
     with open(args.config, "r") as file:
         config = yaml.safe_load(file)
 
-    if args.batch_size is not None:
-        config["batch_size"] = args.batch_size
     config["data_dir"] = args.data_dir
     config["output_dir"] = args.output_dir
     
@@ -80,14 +70,15 @@ def main():
         active_surrogates.append("sd15")
         
     num_surrogates = len(active_surrogates) if len(active_surrogates) > 0 else 1
-    log_with = "wandb" if args.use_wandb else None
+    use_wandb = config.get("use_wandb", False)
+    log_with = "wandb" if use_wandb else None
     accelerator = Accelerator(
-        mixed_precision="fp16", 
+        mixed_precision="bf16", 
         gradient_accumulation_steps=num_surrogates,
         log_with=log_with
     )
 
-    if args.use_wandb and accelerator.is_main_process:
+    if use_wandb and accelerator.is_main_process:
         accelerator.init_trackers(
             project_name=config.get("project_name", "diffvax"),
             config={**config, **vars(args)}
@@ -112,12 +103,9 @@ def main():
     data_dir = ensure_dataset_in_data_dir("ozdentarikcan/DiffVaxDataset", data_dir=args.data_dir)
     train_list, val_list = get_train_val_image_prompt_list(data_dir)
     
-    train_masks_subdir = args.masks_subdir if args.masks_subdir else config.get("masks_subdir", "train/masks")
-    val_masks_subdir = args.val_masks_subdir if args.val_masks_subdir else (
-        args.masks_subdir.replace("train", "validation") if (args.masks_subdir and "train" in args.masks_subdir) 
-        else config.get("val_masks_subdir", "validation/masks")
-    )
-    mask_prefix = args.mask_prefix if args.mask_prefix else config.get("mask_prefix", "mask_")
+    train_masks_subdir = config.get("masks_subdir", "train/masks")
+    val_masks_subdir = config.get("val_masks_subdir", "validation/masks")
+    mask_prefix = config.get("mask_prefix", "mask_")
 
     train_dataset = DiffVaxDataset(
         train_list, 
@@ -135,8 +123,22 @@ def main():
         mask_prefix=mask_prefix
     )
     
-    train_loader = DataLoader(train_dataset, batch_size=config["batch_size"], shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=config["batch_size"], shuffle=False)
+    train_loader = DataLoader(
+        train_dataset, 
+        batch_size=config["batch_size"], 
+        shuffle=True, 
+        num_workers=2, 
+        pin_memory=True, 
+        persistent_workers=True
+    )
+    val_loader = DataLoader(
+        val_dataset, 
+        batch_size=config["batch_size"], 
+        shuffle=False, 
+        num_workers=2, 
+        pin_memory=True, 
+        persistent_workers=True
+    )
     
     # 4. Prepare everything with Accelerator
     immunizer_unet, optimizer, train_loader, val_loader = accelerator.prepare(
@@ -147,11 +149,13 @@ def main():
         surrogate_sd.to(accelerator.device)
 
     # 5. Early Stopping setup
-    early_stopping = EarlyStopping(patience=args.patience, min_delta=args.min_delta)
+    patience = config.get("patience", 15)
+    min_delta = config.get("min_delta", 1e-4)
+    early_stopping = EarlyStopping(patience=patience, min_delta=min_delta)
     best_model_path = os.path.join(args.output_dir, "diffvax_best.pth")
 
     # 6. Training Loop
-    max_epochs = args.epochs
+    max_epochs = config.get("epochs", 300)
     steps_per_epoch = len(train_loader)
     total_steps = min(config.get("iter_num", 1000000), max_epochs * steps_per_epoch)
     
@@ -193,7 +197,6 @@ def main():
                     sd_loss = surrogate_sd.compute_loss(immunized_images, original_images, masks, prompts)
                     total_loss += sd_loss
                     sd15_loss_val = sd_loss.item()
-                    torch.cuda.empty_cache()
                 
                 accelerator.backward(total_loss)
                 optimizer.step()
@@ -204,7 +207,7 @@ def main():
             progress_bar.update(1)
             progress_bar.set_postfix({"loss": f"{total_loss.item():.4f}", "epoch": epoch})
             
-            if args.use_wandb:
+            if use_wandb:
                 accelerator.log({"train/step_loss": total_loss.item(), "train/sd15_loss": sd15_loss_val}, step=global_step)
 
             global_step += 1
@@ -240,7 +243,7 @@ def main():
                 writer = csv.writer(f)
                 writer.writerow([global_step, epoch, avg_train_loss, avg_train_loss, avg_val_loss])
 
-            if args.use_wandb:
+            if use_wandb:
                 accelerator.log({
                     "epoch": epoch,
                     "train/epoch_loss": avg_train_loss,
@@ -251,9 +254,9 @@ def main():
             is_best, should_stop = early_stopping(avg_val_loss, unwrapped_model.state_dict(), best_model_path)
             
             if is_best:
-                accelerator.print(f"\n[Época {epoch}] 🔥 Novo melhor modelo salvo em {best_model_path} (val_loss: {avg_val_loss:.4f})")
+                accelerator.print(f"\n[Epoch {epoch}] Best new model saved at {best_model_path} (val_loss: {avg_val_loss:.4f})")
             else:
-                accelerator.print(f"\n[Época {epoch}] val_loss: {avg_val_loss:.4f} (Paciência: {early_stopping.counter}/{early_stopping.patience})")
+                accelerator.print(f"\n[Epoch {epoch}] val_loss: {avg_val_loss:.4f} (Patience: {early_stopping.counter}/{early_stopping.patience})")
 
             # Periodic checkpoint every 5 epochs
             if epoch % 5 == 0:
@@ -261,16 +264,16 @@ def main():
                 torch.save(unwrapped_model.state_dict(), epoch_path)
 
             if should_stop:
-                accelerator.print(f"\n🛑 Early Stopping ativado na época {epoch}! O modelo parou de evoluir no conjunto de validação.")
+                accelerator.print(f"\n Early Stopping activated at epoch {epoch}! The model stopped evolving on the validation set.")
                 break
 
     if accelerator.is_main_process:
         save_path = os.path.join(args.output_dir, "diffvax_final.pth")
         unwrapped_model = accelerator.unwrap_model(immunizer_unet)
         torch.save(unwrapped_model.state_dict(), save_path)
-        accelerator.print(f"Treinamento finalizado! Modelo final salvo em {save_path}")
+        accelerator.print(f"Training finished! Final model saved at {save_path}")
         
-    if args.use_wandb:
+    if use_wandb:
         accelerator.end_training()
 
 

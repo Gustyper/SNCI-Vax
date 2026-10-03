@@ -30,6 +30,11 @@ def main():
         if 'sd15_loss' in df.columns:
             plt.plot(df['step'], df['sd15_loss'], label='SD 1.5 Loss', color='red', alpha=0.7)
             
+        if 'val_loss' in df.columns:
+            # We want to plot val_loss using epochs on the X axis, or just steps.
+            # But the val_loss is logged alongside the global_step, so plotting against step is fine!
+            plt.plot(df['step'], df['val_loss'], label='Validation Loss', color='green', linewidth=2, linestyle='--')
+            
         # Adicione novos surrogates aqui no futuro (ex: ip2p_loss)
         if 'ip2p_loss' in df.columns:
             plt.plot(df['step'], df['ip2p_loss'], label='InstructPix2Pix Loss', color='blue', alpha=0.7)

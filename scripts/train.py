@@ -10,6 +10,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 import torch
+import lpips
 from accelerate import Accelerator
 from torch.utils.data import DataLoader
 
@@ -98,6 +99,12 @@ def main():
         for param in surrogate_sd.parameters():
             param.requires_grad = False
 
+    # LPIPS Metric
+    accelerator.print("Loading LPIPS (AlexNet)...")
+    lpips_loss_fn = lpips.LPIPS(net='alex').eval()
+    for param in lpips_loss_fn.parameters():
+        param.requires_grad = False
+
     # 3. Dataset & DataLoader
     accelerator.print("Preparing Datasets...")
     data_dir = ensure_dataset_in_data_dir("ozdentarikcan/DiffVaxDataset", data_dir=args.data_dir)
@@ -147,6 +154,7 @@ def main():
     
     if surrogate_sd:
         surrogate_sd.to(accelerator.device)
+    lpips_loss_fn.to(accelerator.device)
 
     # 5. Early Stopping setup
     patience = config.get("patience", 15)
@@ -162,7 +170,7 @@ def main():
     if accelerator.is_main_process:
         with open(history_csv, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["step", "epoch", "total_loss", "sd15_loss", "val_loss"])
+            writer.writerow(["step", "epoch", "total_loss", "sd15_loss", "lpips_loss", "val_loss"])
 
     global_step = 0
     epoch = 0
@@ -185,8 +193,8 @@ def main():
             with accelerator.accumulate(immunizer_unet):
                 # Forward pass of immunizer
                 noise = immunizer_unet(original_images) 
-                alpha = config["alpha"] / 255.0
-                noise = torch.clamp(noise, -alpha, alpha)
+                noise_clamp = config.get("noise_clamp", 32) / 255.0
+                noise = torch.clamp(noise, -noise_clamp, noise_clamp)
                 immunized_images = torch.clamp(original_images + noise, -1.0, 1.0)
                 
                 total_loss = 0.0
@@ -198,6 +206,15 @@ def main():
                     total_loss += sd_loss
                     sd15_loss_val = sd_loss.item()
                 
+                # --- LPIPS Loss ---
+                # LPIPS expects inputs in [-1, 1], which they already are.
+                lpips_val = lpips_loss_fn(immunized_images, original_images).mean()
+                lambda_lpips = config.get("lambda_lpips", 1.0)
+                
+                # We ADD lpips_loss because we want to minimize perceptual difference
+                total_loss += (lambda_lpips * lpips_val)
+                lpips_loss_val = lpips_val.item()
+                
                 accelerator.backward(total_loss)
                 optimizer.step()
                 optimizer.zero_grad()
@@ -208,7 +225,11 @@ def main():
             progress_bar.set_postfix({"loss": f"{total_loss.item():.4f}", "epoch": epoch})
             
             if use_wandb:
-                accelerator.log({"train/step_loss": total_loss.item(), "train/sd15_loss": sd15_loss_val}, step=global_step)
+                accelerator.log({
+                    "train/step_loss": total_loss.item(), 
+                    "train/sd15_loss": sd15_loss_val,
+                    "train/lpips_loss": lpips_loss_val
+                }, step=global_step)
 
             global_step += 1
             
@@ -227,8 +248,8 @@ def main():
                 v_prompts = val_batch["prompt"]
                 
                 v_noise = immunizer_unet(v_orig_images)
-                alpha = config["alpha"] / 255.0
-                v_noise = torch.clamp(v_noise, -alpha, alpha)
+                noise_clamp = config.get("noise_clamp", 32) / 255.0
+                v_noise = torch.clamp(v_noise, -noise_clamp, noise_clamp)
                 v_immunized = torch.clamp(v_orig_images + v_noise, -1.0, 1.0)
                 
                 if surrogate_sd:
@@ -241,7 +262,9 @@ def main():
         if accelerator.is_main_process:
             with open(history_csv, "a", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow([global_step, epoch, avg_train_loss, avg_train_loss, avg_val_loss])
+                # For avg values, we just write the last batch's components to save tracking complexity, or track properly.
+                # Writing latest batch components to CSV
+                writer.writerow([global_step, epoch, avg_train_loss, sd15_loss_val, lpips_loss_val, avg_val_loss])
 
             if use_wandb:
                 accelerator.log({

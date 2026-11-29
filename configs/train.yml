@@ -2,10 +2,12 @@
 
 # Training
 learning_rate: 0.0001
-batch_size: 8 # 5 -> ~24.5 GB VRAM needed
+batch_size: 4 # Fits comfortably in 22 GB VRAM (L4); increase if using A100
 noise_clamp: 32 # Smooth tanh bound in [-noise_clamp/255, +noise_clamp/255] (32 = +-16/255 RGB). Set null or 0 to disable.
 lambda_lpips: 1.0
-attack_timestep: 999 # Early-stage denoising timestep (DiffusionGuard uses 999)
+vae_loss_weight: 1.0   # PhotoGuard VAE encoder attack weight (deterministic, pushes latent to gray)
+unet_loss_weight: 1.0  # 1-step UNet targeted attack weight inside clothing mask (set 0.0 for pure PhotoGuard VAE)
+attack_timestep: 500   # Mid-stage timestep for clean 1-step z0 prediction
 epochs: 5
 
 # Model

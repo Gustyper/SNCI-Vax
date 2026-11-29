@@ -34,7 +34,7 @@ class EarlyStopping:
         self.early_stop = False
 
     def __call__(self, val_loss, model_state, path):
-        # We minimize loss (more negative loss means higher adversary noise norm)
+        # We minimize validation loss
         if val_loss < self.best_loss - self.min_delta:
             self.best_loss = val_loss
             self.counter = 0
@@ -104,13 +104,20 @@ def main():
     # Surrogates
     surrogate_sd = None
     if "sd15" in active_surrogates:
-        attack_timestep = int(config.get("attack_timestep", 999))
-        accelerator.print(f"Loading SD 1.5 Inpainting Surrogate (dtype={surrogate_dtype}, timestep={attack_timestep})...")
+        attack_timestep = int(config.get("attack_timestep", 500))
+        vae_loss_weight = float(config.get("vae_loss_weight", 1.0))
+        unet_loss_weight = float(config.get("unet_loss_weight", 1.0))
+        accelerator.print(
+            f"Loading SD 1.5 Inpainting Surrogate (dtype={surrogate_dtype}, "
+            f"timestep={attack_timestep}, vae_w={vae_loss_weight}, unet_w={unet_loss_weight})..."
+        )
         surrogate_sd = SDInpaintingSurrogate(
             model_id=config.get("attack_model_link", "runwayml/stable-diffusion-inpainting"),
             timestep=attack_timestep,
             cache_dir=args.cache_dir,
             dtype=surrogate_dtype,
+            vae_loss_weight=vae_loss_weight,
+            unet_loss_weight=unet_loss_weight,
         ).eval()
         # Ensure it's frozen
         for param in surrogate_sd.parameters():

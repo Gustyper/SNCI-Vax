@@ -47,6 +47,14 @@ class EarlyStopping:
             return False, self.early_stop
 
 
+def apply_noise_bound(raw_noise, noise_clamp_cfg):
+    """Apply smooth tanh bound to keep gradients alive, or leave unclamped if None/<=0."""
+    if noise_clamp_cfg is not None and float(noise_clamp_cfg) > 0:
+        noise_bound = float(noise_clamp_cfg) / 255.0
+        return noise_bound * torch.tanh(raw_noise)
+    return raw_noise
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train DiffVax Ensemble Attack")
     parser.add_argument("--config", type=str, default="configs/train.yml")
@@ -73,8 +81,11 @@ def main():
     num_surrogates = len(active_surrogates) if len(active_surrogates) > 0 else 1
     use_wandb = config.get("use_wandb", False)
     log_with = "wandb" if use_wandb else None
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    mixed_precision = "bf16" if use_bf16 else "fp16"
+    surrogate_dtype = torch.bfloat16 if use_bf16 else torch.float16
     accelerator = Accelerator(
-        mixed_precision="bf16", 
+        mixed_precision=mixed_precision, 
         gradient_accumulation_steps=num_surrogates,
         log_with=log_with
     )
@@ -93,8 +104,14 @@ def main():
     # Surrogates
     surrogate_sd = None
     if "sd15" in active_surrogates:
-        accelerator.print("Loading SD 1.5 Inpainting Surrogate...")
-        surrogate_sd = SDInpaintingSurrogate(cache_dir=args.cache_dir).eval()
+        attack_timestep = int(config.get("attack_timestep", 999))
+        accelerator.print(f"Loading SD 1.5 Inpainting Surrogate (dtype={surrogate_dtype}, timestep={attack_timestep})...")
+        surrogate_sd = SDInpaintingSurrogate(
+            model_id=config.get("attack_model_link", "runwayml/stable-diffusion-inpainting"),
+            timestep=attack_timestep,
+            cache_dir=args.cache_dir,
+            dtype=surrogate_dtype,
+        ).eval()
         # Ensure it's frozen
         for param in surrogate_sd.parameters():
             param.requires_grad = False
@@ -180,6 +197,8 @@ def main():
     while epoch < max_epochs and global_step < total_steps:
         immunizer_unet.train()
         epoch_loss_sum = 0.0
+        epoch_sd_sum = 0.0
+        epoch_lpips_sum = 0.0
         epoch_steps = 0
 
         for batch in train_loader:
@@ -189,12 +208,12 @@ def main():
             original_images = batch["image"]
             masks = batch["mask"]
             prompts = batch["prompt"]
+            grad_norm_val = 0.0
             
             with accelerator.accumulate(immunizer_unet):
-                # Forward pass of immunizer
-                noise = immunizer_unet(original_images) 
-                noise_clamp = config.get("noise_clamp", 32) / 255.0
-                noise = torch.clamp(noise, -noise_clamp, noise_clamp)
+                # Forward pass of immunizer (smooth tanh bound keeps gradients alive)
+                raw_noise = immunizer_unet(original_images)
+                noise = apply_noise_bound(raw_noise, config.get("noise_clamp", 32))
                 immunized_images = torch.clamp(original_images + noise, -1.0, 1.0)
                 
                 total_loss = 0.0
@@ -203,43 +222,60 @@ def main():
                 # --- Surrogate A: SD Inpainting ---
                 if surrogate_sd:
                     sd_loss = surrogate_sd.compute_loss(immunized_images, original_images, masks, prompts)
-                    total_loss += sd_loss
+                    total_loss = total_loss + sd_loss
                     sd15_loss_val = sd_loss.item()
                 
                 # --- LPIPS Loss ---
                 # LPIPS expects inputs in [-1, 1], which they already are.
-                lpips_val = lpips_loss_fn(immunized_images, original_images).mean()
-                lambda_lpips = config.get("lambda_lpips", 1.0)
+                lpips_val = lpips_loss_fn(immunized_images.float(), original_images.float()).mean()
+                lambda_lpips = float(config.get("lambda_lpips", 1.0))
                 
                 # We ADD lpips_loss because we want to minimize perceptual difference
-                total_loss += (lambda_lpips * lpips_val)
+                total_loss = total_loss + (lambda_lpips * lpips_val)
                 lpips_loss_val = lpips_val.item()
                 
                 accelerator.backward(total_loss)
+                if accelerator.sync_gradients:
+                    grad_norm = accelerator.clip_grad_norm_(immunizer_unet.parameters(), max_norm=1.0)
+                    grad_norm_val = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else float(grad_norm)
                 optimizer.step()
                 optimizer.zero_grad()
                 
             epoch_loss_sum += total_loss.item()
+            epoch_sd_sum += sd15_loss_val
+            epoch_lpips_sum += lpips_loss_val
             epoch_steps += 1
             progress_bar.update(1)
-            progress_bar.set_postfix({"loss": f"{total_loss.item():.4f}", "epoch": epoch})
+            progress_bar.set_postfix({
+                "loss": f"{total_loss.item():.4f}",
+                "sd": f"{sd15_loss_val:.4f}",
+                "lpips": f"{lpips_loss_val:.4f}",
+                "grad": f"{grad_norm_val:.4f}",
+                "epoch": epoch,
+            })
             
             if use_wandb:
                 accelerator.log({
                     "train/step_loss": total_loss.item(), 
                     "train/sd15_loss": sd15_loss_val,
-                    "train/lpips_loss": lpips_loss_val
+                    "train/lpips_loss": lpips_loss_val,
+                    "train/grad_norm": grad_norm_val,
                 }, step=global_step)
 
             global_step += 1
             
         epoch += 1
         avg_train_loss = epoch_loss_sum / max(1, epoch_steps)
+        avg_train_sd = epoch_sd_sum / max(1, epoch_steps)
+        avg_train_lpips = epoch_lpips_sum / max(1, epoch_steps)
 
         # --- Validation Loop at end of each epoch ---
         immunizer_unet.eval()
         val_loss_sum = 0.0
+        val_sd_sum = 0.0
+        val_lpips_sum = 0.0
         val_steps = 0
+        lambda_lpips = float(config.get("lambda_lpips", 1.0))
         
         with torch.no_grad():
             for val_batch in val_loader:
@@ -247,30 +283,43 @@ def main():
                 v_masks = val_batch["mask"]
                 v_prompts = val_batch["prompt"]
                 
-                v_noise = immunizer_unet(v_orig_images)
-                noise_clamp = config.get("noise_clamp", 32) / 255.0
-                v_noise = torch.clamp(v_noise, -noise_clamp, noise_clamp)
+                v_raw_noise = immunizer_unet(v_orig_images)
+                v_noise = apply_noise_bound(v_raw_noise, config.get("noise_clamp", 32))
                 v_immunized = torch.clamp(v_orig_images + v_noise, -1.0, 1.0)
                 
+                v_total = 0.0
+                v_sd_val = 0.0
                 if surrogate_sd:
-                    v_loss = surrogate_sd.compute_loss(v_immunized, v_orig_images, v_masks, v_prompts)
-                    val_loss_sum += v_loss.item()
-                    val_steps += 1
+                    v_sd = surrogate_sd.compute_loss(v_immunized, v_orig_images, v_masks, v_prompts)
+                    v_sd_val = v_sd.item()
+                    v_total += v_sd_val
+                
+                v_lpips = lpips_loss_fn(v_immunized.float(), v_orig_images.float()).mean().item()
+                v_total += lambda_lpips * v_lpips
+                
+                val_loss_sum += v_total
+                val_sd_sum += v_sd_val
+                val_lpips_sum += v_lpips
+                val_steps += 1
                     
         avg_val_loss = val_loss_sum / max(1, val_steps)
+        avg_val_sd = val_sd_sum / max(1, val_steps)
+        avg_val_lpips = val_lpips_sum / max(1, val_steps)
         
         if accelerator.is_main_process:
             with open(history_csv, "a", newline="") as f:
                 writer = csv.writer(f)
-                # For avg values, we just write the last batch's components to save tracking complexity, or track properly.
-                # Writing latest batch components to CSV
-                writer.writerow([global_step, epoch, avg_train_loss, sd15_loss_val, lpips_loss_val, avg_val_loss])
+                writer.writerow([global_step, epoch, avg_train_loss, avg_train_sd, avg_train_lpips, avg_val_loss])
 
             if use_wandb:
                 accelerator.log({
                     "epoch": epoch,
                     "train/epoch_loss": avg_train_loss,
-                    "val/loss": avg_val_loss
+                    "train/epoch_sd15_loss": avg_train_sd,
+                    "train/epoch_lpips_loss": avg_train_lpips,
+                    "val/loss": avg_val_loss,
+                    "val/sd15_loss": avg_val_sd,
+                    "val/lpips_loss": avg_val_lpips,
                 }, step=global_step)
 
             unwrapped_model = accelerator.unwrap_model(immunizer_unet)

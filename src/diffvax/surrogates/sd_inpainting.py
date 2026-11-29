@@ -4,12 +4,14 @@ from diffvax.surrogates.base import BaseSurrogate
 import torch.nn.functional as F
 
 class SDInpaintingSurrogate(BaseSurrogate):
-    def __init__(self, model_id="runwayml/stable-diffusion-inpainting", timestep=50, cache_dir=None):
+    def __init__(self, model_id="runwayml/stable-diffusion-inpainting", timestep=999, cache_dir=None, dtype=None):
         super().__init__()
+        if dtype is None:
+            dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
         self.pipe = StableDiffusionInpaintPipeline.from_pretrained(
             model_id,
-            torch_dtype=torch.float16,
-            safety_checker=None,           # Desabling this will allow our prompts to be accepted
+            torch_dtype=dtype,
+            safety_checker=None,           # Disabling this will allow our prompts to be accepted
             requires_safety_checker=False,
             cache_dir=cache_dir
         )
@@ -99,8 +101,8 @@ class SDInpaintingSurrogate(BaseSurrogate):
             encoder_hidden_states=text_embeddings
         ).sample
         
-        # 7. Compute Loss
-        l2_norm = torch.norm(noise_pred, p=2, dim=(1,2,3)).mean()
-        loss = -l2_norm
+        # 7. Compute Loss (DiffusionGuard-style squared noise energy in float32)
+        # Starts around -1.0 (unit-variance predicted noise), keeping numerical scale aligned with LPIPS.
+        loss = -(noise_pred.float() ** 2).mean()
         
         return loss

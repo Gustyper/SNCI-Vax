@@ -99,8 +99,13 @@ class NestedUNet(nn.Module):
             self.final2 = nn.Conv2d(nb_filter[0], num_classes, kernel_size=1)
             self.final3 = nn.Conv2d(nb_filter[0], num_classes, kernel_size=1)
             self.final4 = nn.Conv2d(nb_filter[0], num_classes, kernel_size=1)
+            for layer in (self.final1, self.final2, self.final3, self.final4):
+                nn.init.normal_(layer.weight, mean=0.0, std=0.01)
+                nn.init.zeros_(layer.bias)
         else:
             self.final = nn.Conv2d(nb_filter[0], num_classes, kernel_size=1)
+            nn.init.normal_(self.final.weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.final.bias)
 
     def forward(self, input):
         x0_0 = self.conv0_0(input)

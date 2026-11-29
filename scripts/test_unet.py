@@ -42,10 +42,14 @@ def main():
     # 3. Forward Pass (Immunization)
     print("Generating adversarial noise via U-Net...")
     with torch.no_grad():
-        noise = unet(img_tensor)
-        noise_clamp = args.noise_clamp / 255.0
-        # Clamp noise to ensure imperceptibility bounds
-        noise = torch.clamp(noise, -noise_clamp, noise_clamp)
+        raw_noise = unet(img_tensor)
+        if args.noise_clamp is not None and args.noise_clamp > 0:
+            noise_bound = args.noise_clamp / 255.0
+            # Match smooth tanh bounding used during training
+            noise = noise_bound * torch.tanh(raw_noise)
+        else:
+            noise = raw_noise
+            noise_bound = float(noise.abs().max().item()) + 1e-8
         # Add noise to the ENTIRE image
         immunized_tensor = torch.clamp(img_tensor + noise, -1.0, 1.0)
         
@@ -55,9 +59,9 @@ def main():
     immunized_pil = Image.fromarray((immunized_np * 255).astype("uint8"))
     
     # 4. Visualize the Noise
-    # Noise is extremely small [-noise_clamp, noise_clamp]. We normalize it to [0, 1] for visualization.
-    # -noise_clamp becomes 0 (black), 0 becomes 0.5 (gray), +noise_clamp becomes 1 (white)
-    noise_vis_tensor = (noise / noise_clamp + 1.0) / 2.0
+    # Noise is in [-noise_bound, noise_bound]. We normalize it to [0, 1] for visualization.
+    # -noise_bound becomes 0 (black), 0 becomes 0.5 (gray), +noise_bound becomes 1 (white)
+    noise_vis_tensor = (noise / noise_bound + 1.0) / 2.0
     noise_np = noise_vis_tensor.cpu().permute(0, 2, 3, 1).squeeze(0).numpy()
     noise_pil = Image.fromarray((noise_np * 255).astype("uint8"))
     

@@ -3,8 +3,9 @@
 # Training
 learning_rate: 0.0001
 batch_size: 8 # 5 -> ~24.5 GB VRAM needed
-noise_clamp: 32
+noise_clamp: 32 # Smooth tanh bound in [-noise_clamp/255, +noise_clamp/255] (32 = +-16/255 RGB). Set null or 0 to disable.
 lambda_lpips: 1.0
+attack_timestep: 999 # Early-stage denoising timestep (DiffusionGuard uses 999)
 epochs: 5
 
 # Model

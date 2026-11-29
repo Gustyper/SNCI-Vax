@@ -48,12 +48,12 @@ class DiffVaxDataset(Dataset):
             mask_prefix=self.mask_prefix,
         )
         
-        mask_torch, image_torch, non_masked_image_torch = prepare_mask_and_masked_image(
+        mask_torch, _, non_masked_image_torch = prepare_mask_and_masked_image(
             image, image_mask
         )
         
         return {
-            "image": image_torch.squeeze(0), # (3, H, W)
-            "mask": mask_torch.squeeze(0),   # (1, H, W)
+            "image": non_masked_image_torch.squeeze(0), # (3, H, W) full original image in [-1, 1]
+            "mask": mask_torch.squeeze(0),              # (1, H, W) binary mask (1 = edit region)
             "prompt": prompt
         }
